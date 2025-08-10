@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<title>Flappy Poop 💩</title>
+<style>
+  :root { color-scheme: light; }
+  html, body { margin:0; height:100%; background:#b3e5fc; font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+  body { overflow:hidden; touch-action:manipulation; }
+  #wrap { position:fixed; inset:0; display:grid; place-items:center; background:#b3e5fc; }
+  canvas { display:block; width:100vw; height:100vh; background:linear-gradient(#b3e5fc,#e0f7fa); }
+  #ui { pointer-events:none; position:fixed; inset:0; padding:12px; display:flex; justify-content:space-between; }
+  .hud { pointer-events:none; backdrop-filter:saturate(1.2) blur(4px); background:rgba(255,255,255,.35); border-radius:14px; padding:8px 10px; font-weight:700; }
+  #overlay { position:fixed; inset:0; display:grid; place-items:center; background:rgba(0,0,0,.35); }
+  .card { background:white; border-radius:18px; padding:16px 18px; box-shadow:0 10px 30px rgba(0,0,0,.2); text-align:center; width:min(92vw,420px); }
+  .card h1 { margin:6px 0 4px; font-size:20px; }
+  .btn { pointer-events:auto; border:0; border-radius:12px; padding:12px 16px; font-weight:800; }
+  .btn.primary { background:#111; color:#fff; }
+  .btn.ghost { background:#eee; }
+  #mobileBtns { position:fixed; left:0; right:0; bottom:12px; display:flex; justify-content:space-between; padding:0 12px; gap:8px; }
+  #mobileBtns .btn { padding:12px 16px; opacity:.9; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" aria-label="Flappy Poop game canvas"></canvas>
+  <div id="ui">
+    <div class="hud" id="scoreHud">Punti: <b>0</b> · Record: <b>0</b></div>
+    <div class="hud" id="hintHud">Tocca per saltare · Pausa: doppio tap</div>
+  </div>
+  <div id="overlay">
+    <div class="card">
+      <h1>Flappy Poop 💩</h1>
+      <p style="margin:6px 0 12px">Tocca “Avvia” e poi tocca lo schermo per saltare tra i gabinetti 🚽</p>
+      <div style="display:flex; gap:8px; justify-content:center">
+        <button class="btn primary" id="startBtn">Avvia</button>
+        <button class="btn ghost" id="muteBtn">Audio: ON</button>
+      </div>
+    </div>
+  </div>
+  <div id="mobileBtns" style="display:none">
+    <button class="btn primary" id="jumpBtn">Salta</button>
+    <button class="btn ghost" id="restartBtn">Ricomincia</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ===== Canvas setup (HiDPI + fullscreen) =====
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  function resizeCanvas() {
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    canvas.width  = Math.floor(innerWidth  * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  addEventListener('resize', resizeCanvas, {passive:true});
+  resizeCanvas();
+
+  // ===== Simple RNG =====
+  function rngSeed(s=Date.now()%2147483647){ return () => (s = s*48271 % 2147483647)/2147483647; }
+  const R = rngSeed();
+
+  // ===== Game state =====
+  const state = {
+    running:false, paused:false, gameOver:false,
+    score:0, best:0, t:0, spawn:0,
+    G:2000, FLAP:-600, SPEED:200, GAP:140, groundFrac:0.85,
+    poop:{ x:0, y:0, w:40, h:40, vy:0, blink:0 },
+    toilets:[],
+  };
+  // load best
+  try { state.best = +localStorage.getItem('fp_best')||0; } catch {}
+
+  // ===== WebAudio (procedural sounds) =====
+  let ac=null, master=null, musicGain=null, sfxGain=null;
+  let musicEnabled = true;
+  function setupAudio() {
+    if (ac) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ac = new AC();
+    master = ac.createGain(); master.gain.value = 0.8; master.connect(ac.destination);
+    musicGain = ac.createGain(); musicGain.gain.value = 0.35; musicGain.connect(master);
+    sfxGain   = ac.createGain(); sfxGain.gain.value = 0.9;  sfxGain.connect(master);
+    startMusicLoop(); // set up but won't hear until user gesture resumes context
+  }
+  function resumeAudio() {
+    if (!ac) setupAudio();
+    if (ac.state !== 'running') ac.resume();
+  }
+  // Fart SFX: filtered noise with short envelope
+  function playFart() {
+    if (!ac) return;
+    const dur = 0.22;
+    const noise = ac.createBufferSource();
+    const buffer = ac.createBuffer(1, Math.floor(ac.sampleRate*dur), ac.sampleRate);
+    const data = buffer.getChannelData(0);
+    let prev=0;
+    for (let i=0;i<data.length;i++){
+      const t=i/data.length;
+      const env=(1-t)*(1-t);
+      const n=(Math.random()*2-1)*0.7;
+      prev = prev*0.85 + n*0.15; // simple LPF
+      data[i]= prev * env * 0.9;
+    }
+    noise.buffer=buffer;
+
+    const filter = ac.createBiquadFilter();
+    filter.type='bandpass'; filter.frequency.value = 300; filter.Q.value=0.7;
+
+    const gain = ac.createGain(); gain.gain.setValueAtTime(0.0001, ac.currentTime);
+    gain.gain.exponentialRampToValueAtTime(1.0, ac.currentTime+0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime+dur);
+
+    noise.connect(filter); filter.connect(gain); gain.connect(sfxGain);
+    noise.start(); noise.stop(ac.currentTime+dur+0.02);
+  }
+  // 8-bit music: chord loop A minor → Dm → G → F, square waves
+  const A4=440, C5=A4*Math.pow(2,3/12), E5=A4*Math.pow(2,7/12);
+  const D4=A4*Math.pow(2,-5/12), F4=A4*Math.pow(2,-3/12);
+  const G4=A4*Math.pow(2,-2/12), B4=A4*Math.pow(2,2/12);
+  const PROG = [
+    [A4, C5, E5],
+    [D4, F4, A4],
+    [G4, B4, D4],
+    [F4, A4, C5],
+  ];
+  let musicTimer=null;
+  function startMusicLoop() {
+    if (!ac) return;
+    stopMusic();
+    let step=0;
+    function tick() {
+      if (!musicEnabled) { musicTimer = setTimeout(tick, 1000); return; }
+      const notes = PROG[step%PROG.length];
+      const dur=0.9;
+      // three oscillators for the chord
+      const now = ac.currentTime+0.01;
+      notes.forEach(freq => {
+        const o = ac.createOscillator();
+        o.type='square'; o.frequency.setValueAtTime(freq, now);
+        const g = ac.createGain();
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime(0.4, now+0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, now+dur);
+        o.connect(g); g.connect(musicGain);
+        o.start(now); o.stop(now+dur+0.05);
+      });
+      step++;
+      musicTimer = setTimeout(tick, 1000); // ~1s per chord
+    }
+    musicTimer = setTimeout(tick, 200);
+  }
+  function stopMusic(){ if (musicTimer){ clearTimeout(musicTimer); musicTimer=null; } }
+
+  // ===== UI =====
+  const overlay = document.getElementById('overlay');
+  const startBtn = document.getElementById('startBtn');
+  const muteBtn  = document.getElementById('muteBtn');
+  const scoreHud = document.getElementById('scoreHud').querySelector('b').parentElement;
+  const mobileBtns = document.getElementById('mobileBtns');
+  const jumpBtn = document.getElementById('jumpBtn');
+  const restartBtn = document.getElementById('restartBtn');
+
+  function updateHud(){
+    const html = `Punti: <b>${state.score|0}</b> · Record: <b>${state.best|0}</b>`;
+    document.getElementById('scoreHud').innerHTML = html;
+  }
+  updateHud();
+
+  muteBtn.addEventListener('click', () => {
+    musicEnabled = !musicEnabled;
+    muteBtn.textContent = `Audio: ${musicEnabled ? 'ON' : 'OFF'}`;
+    if (musicEnabled) { resumeAudio(); startMusicLoop(); }
+  });
+
+  // ===== Controls =====
+  function jump() {
+    if (!state.running) {
+      resumeAudio();
+      state.running = true;
+      state.paused = false;
+      overlay.style.display = 'none';
+      mobileBtns.style.display = 'flex';
+      return;
+    }
+    if (state.gameOver) {
+      restart();
+      return;
+    }
+    state.poop.vy = state.FLAP;
+    playFart();
+  }
+  window.addEventListener('pointerdown', (e) => { e.preventDefault(); jump(); }, {passive:false});
+  jumpBtn.addEventListener('click', jump);
+  restartBtn.addEventListener('click', () => restart());
+  startBtn.addEventListener('click', () => jump());
+  // pause with double tap
+  let lastTap=0;
+  window.addEventListener('pointerup', () => {
+    const now=performance.now();
+    if (now - lastTap < 250 && state.running && !state.gameOver) {
+      state.paused = !state.paused;
+      overlay.style.display = state.paused ? 'grid' : 'none';
+      document.getElementById('hintHud').textContent = state.paused ? 'In pausa · tap per riprendere' : 'Tocca per saltare · Pausa: doppio tap';
+    }
+    lastTap=now;
+  }, {passive:true});
+
+  // ===== Game logic =====
+  function restart() {
+    const W = canvas.clientWidth, H = canvas.clientHeight;
+    state.poop.x = W*0.28; state.poop.y = H*0.5; state.poop.vy=0; state.poop.w=40; state.poop.h=40;
+    state.toilets.length = 0; state.score = 0; state.t=0; state.spawn=0;
+    state.running = true; state.gameOver=false; state.paused=false;
+    overlay.style.display = 'none';
+    mobileBtns.style.display = 'flex';
+    resumeAudio();
+  }
+  // initial position
+  state.poop.x = canvas.clientWidth*0.28; state.poop.y = canvas.clientHeight*0.5;
+
+  function spawnToilet() {
+    const W = canvas.clientWidth, H = canvas.clientHeight, GAP = state.GAP;
+    const gy = R()*(H - 100 - GAP) + 50;
+    const w = Math.max(50, Math.floor(W*0.16));
+    state.toilets.push({ x: W + w, gapY: gy, w });
+  }
+
+  // ===== Rendering =====
+  function drawPoop(x,y,w,h,t) {
+    // cartoon swirl + eyes + smile (procedural)
+    ctx.save();
+    // shadow
+    const groundY = canvas.clientHeight*state.groundFrac;
+    const sh = Math.min(1, (groundY - y)/100);
+    ctx.fillStyle = `rgba(0,0,0,${0.15+0.2*sh})`;
+    ctx.beginPath(); ctx.ellipse(x, groundY+6, 18 - sh*6, 6 - sh*2, 0, 0, Math.PI*2); ctx.fill();
+
+    // body
+    ctx.fillStyle = '#6d4c41'; ctx.strokeStyle='#4e342e'; ctx.lineWidth=4;
+    const r=w*0.5;
+    // three blobs stacked (simple shapes for perf & reliability)
+    ctx.beginPath(); ctx.ellipse(x, y+h*0.30, w*0.42, h*0.26, 0, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(x, y+h*0.55, w*0.56, h*0.28, 0, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(x, y+h*0.80, w*0.70, h*0.30, 0, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+
+    // eyes
+    ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.arc(x - w*0.18, y+h*0.40, w*0.12, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + w*0.18, y+h*0.40, w*0.12, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle='#000';
+    ctx.beginPath(); ctx.arc(x - w*0.14, y+h*0.40, w*0.06, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + w*0.14, y+h*0.40, w*0.06, 0, Math.PI*2); ctx.fill();
+
+    // smile
+    ctx.strokeStyle='#000'; ctx.lineWidth=3;
+    ctx.beginPath();
+    ctx.moveTo(x - w*0.18, y+h*0.56);
+    ctx.bezierCurveTo(x - w*0.08, y+h*0.64, x + w*0.08, y+h*0.64, x + w*0.18, y+h*0.56);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+  function drawToiletPair(x, gapY, gap, w, groundY) {
+    const rim=14;
+    // body colors
+    ctx.fillStyle='#e0e0e0'; ctx.strokeStyle='#bdbdbd'; ctx.lineWidth=2;
+    // top
+    ctx.beginPath(); ctx.rect(x, 0, w, gapY - gap*0.5 - rim); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#bdbdbd'; ctx.fillRect(x-6, gapY - gap*0.5 - rim, w+12, rim);
+    // bottom
+    ctx.fillStyle='#e0e0e0';
+    const bottomTop = gapY + gap*0.5 + rim;
+    ctx.beginPath(); ctx.rect(x, bottomTop, w, groundY - bottomTop); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#bdbdbd'; ctx.fillRect(x-6, bottomTop - rim, w+12, rim);
+    // water hint
+    ctx.fillStyle='#80deea';
+    ctx.fillRect(x+2, gapY-3, w-4, 6);
+  }
+  function drawBG(t) {
+    const W = canvas.clientWidth, H = canvas.clientHeight, groundY = H*state.groundFrac;
+    ctx.clearRect(0,0,W,H);
+    // hills parallax
+    ctx.fillStyle='#81c784';
+    const hillW=220, hillH=60, speed=40;
+    for(let i=-2;i<8;i++){ const x=((i*hillW) - ((t*speed)%(hillW))); hill(x, groundY-90, hillW*0.8, hillH); }
+    ctx.fillStyle='#66bb6a';
+    for(let i=-2;i<8;i++){ const x=((i*260+120) - ((t*(speed*0.8))%260)); hill(x, groundY-60, 210, 70); }
+    // ground
+    ctx.fillStyle='#8bc34a'; ctx.fillRect(0, groundY, W, H-groundY);
+    ctx.fillStyle='#689f38'; for(let x= -((t*120)%20); x<W; x+=20) ctx.fillRect(x, groundY, 10, 8);
+  }
+  function hill(x,y,w,h){ ctx.beginPath(); ctx.moveTo(x,y); ctx.quadraticCurveTo(x+w*0.5,y-h,x+w,y); ctx.lineTo(x+w,y+h); ctx.lineTo(x,y+h); ctx.closePath(); ctx.fill(); }
+
+  // ===== Loop =====
+  let last=0;
+  function loop(ts) {
+    const dt = Math.min(0.033, (ts - last)/1000 || 0);
+    last = ts;
+    const W = canvas.clientWidth, H = canvas.clientHeight, groundY = H*state.groundFrac;
+
+    if (state.running && !state.paused && !state.gameOver) {
+      state.t += dt; state.spawn += dt;
+      // physics
+      const p = state.poop;
+      p.vy += state.G*dt; p.y += p.vy*dt;
+      if (p.y + p.h*0.5 >= groundY) { p.y = groundY - p.h*0.5; endGame(); }
+      if (p.y - p.h*0.5 <= 0) { p.y = p.h*0.5; }
+
+      // spawn/move toilets
+      if (state.spawn > 1.35) { state.spawn = 0; spawnToilet(); }
+      for (let i=state.toilets.length-1;i>=0;i--){
+        const t = state.toilets[i];
+        t.x -= state.SPEED*dt;
+        if (t.x + t.w < 0) { state.toilets.splice(i,1); state.score++; state.best=Math.max(state.best,state.score); try{localStorage.setItem('fp_best', state.best);}catch{} }
+        const inX = (p.x + p.w*0.5 > t.x) && (p.x - p.w*0.5 < t.x + t.w);
+        if (inX) {
+          if (p.y - p.h*0.5 < t.gapY - state.GAP*0.5 || p.y + p.h*0.5 > t.gapY + state.GAP*0.5) { endGame(); }
+        }
+      }
+      updateHud();
+    }
+
+    // draw
+    drawBG(state.t);
+    // toilets
+    const groundYpx = H*state.groundFrac;
+    state.toilets.forEach(tp => drawToiletPair(tp.x, tp.gapY, state.GAP, tp.w, groundYpx));
+    // poop
+    drawPoop(state.poop.x, state.poop.y, state.poop.w, state.poop.h, state.t);
+
+    requestAnimationFrame(loop);
+  }
+  function endGame() {
+    state.gameOver = true; state.running=false;
+    document.getElementById('restartBtn').style.display = 'inline-block';
+    document.getElementById('jumpBtn').textContent = 'Salta';
+    overlay.style.display = 'grid';
+    const card = overlay.querySelector('.card');
+    card.querySelector('h1').textContent = 'Game Over';
+    card.querySelector('p')?.remove?.();
+    const p = document.createElement('p');
+    p.textContent = `Punteggio: ${state.score|0} · Record: ${state.best|0}`;
+    card.insertBefore(p, card.children[1]);
+  }
+
+  // position poop after first layout
+  state.poop.x = canvas.clientWidth*0.28; state.poop.y = canvas.clientHeight*0.5;
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
